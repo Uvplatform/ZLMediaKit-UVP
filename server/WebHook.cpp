@@ -13,6 +13,7 @@
 #include "Util/onceToken.h"
 #include "Util/NoticeCenter.h"
 #include "Common/config.h"
+#include "Record/MP4Finalization.h"
 #include "Common/MediaSource.h"
 #include "Http/HttpSession.h"
 #include "Http/HttpRequester.h"
@@ -193,13 +194,14 @@ void do_http_hook(const string &url, const ArgsType &body, const function<void(c
         requester->addHeader("X-VHOST", vhost);
     }
     Ticker ticker;
-    requester->startRequester(url, [url, func, bodyStr, body, requester, ticker, retry](const SockException &ex, const Parser &res) mutable {
+    requester->startRequester(url, [url, func, body, requester, ticker, retry](const SockException &ex, const Parser &res) mutable {
         onceToken token(nullptr, [&]() mutable { requester.reset(); });
         parse_http_response(ex, res, [&](const Value &obj, const string &err, bool should_retry) {
             if (!err.empty()) {
                 // hook失败  [AUTO-TRANSLATED:68231f46]
                 // Hook failed
-                WarnL << "hook " << url << " " << ticker.elapsedTime() << "ms,failed" << err << ":" << bodyStr;
+                WarnL << "hook failed, elapsed_ms=" << ticker.elapsedTime() << ", should_retry=" << should_retry
+                      << ", retries_remaining=" << retry;
 
                 if (retry-- > 0 && should_retry) {
                     requester->getPoller()->doDelayTask(MAX(retry_delay, 0.0) * 1000, [url, body, func, retry] {
@@ -214,7 +216,7 @@ void do_http_hook(const string &url, const ArgsType &body, const function<void(c
             } else if (ticker.elapsedTime() > 500) {
                 // hook成功，但是hook响应超过500ms，打印警告日志  [AUTO-TRANSLATED:e03557aa]
                 // Hook succeeded, but hook response exceeded 500ms, print warning log
-                DebugL << "hook " << url << " " << ticker.elapsedTime() << "ms,success:" << bodyStr;
+                DebugL << "hook success, elapsed_ms=" << ticker.elapsedTime();
             }
 
             if (func) {
@@ -638,7 +640,19 @@ void installWebHook() {
         }
         // 执行hook  [AUTO-TRANSLATED:1df68201]
         // Execute hook
-        do_http_hook(hook_record_mp4, getRecordInfo(info), nullptr);
+        auto hook_token = zlm::MP4Finalization::Instance().beginHook();
+        try {
+            do_http_hook(hook_record_mp4, getRecordInfo(info), [hook_token](const Value &, const string &err) {
+                if (hook_token) {
+                    hook_token->complete(!err.empty());
+                }
+            });
+        } catch (...) {
+            if (hook_token) {
+                hook_token->fail();
+            }
+            throw;
+        }
     });
 #endif // ENABLE_MP4
 

@@ -9,13 +9,16 @@
  */
 
 #ifdef ENABLE_MP4
+#include <cerrno>
 #include <ctime>
+#include <system_error>
 #include <sys/stat.h>
 #include "Util/File.h"
 #include "Common/config.h"
 #include "MP4Recorder.h"
 #include "Thread/WorkThreadPool.h"
 #include "MP4Muxer.h"
+#include "MP4Finalization.h"
 
 using namespace std;
 using namespace toolkit;
@@ -29,15 +32,31 @@ MP4Recorder::MP4Recorder(const MediaTuple &tuple, const string &path, size_t max
     _info.folder = path;
     GET_CONFIG(uint32_t, s_max_second, Protocol::kMP4MaxSecond);
     _max_second = max_second ? max_second : s_max_second;
+    zlm::MP4Finalization::Instance().registerRecorder(this);
 }
 
 MP4Recorder::~MP4Recorder() {
     try {
         flush();
-        closeFile();
-    } catch (std::exception &ex) {
-        WarnL << ex.what();
+    } catch (const std::exception &) {
+        zlm::MP4Finalization::Instance().recordFailure();
+        WarnL << "MP4 flush failed";
+    } catch (...) {
+        zlm::MP4Finalization::Instance().recordFailure();
+        WarnL << "MP4 flush failed";
     }
+    try {
+        closeFile();
+    } catch (const std::exception &) {
+        zlm::MP4Finalization::Instance().recordFailure();
+        WarnL << "MP4 close dispatch failed";
+    } catch (...) {
+        zlm::MP4Finalization::Instance().recordFailure();
+        WarnL << "MP4 close dispatch failed";
+    }
+    // closeFile() has admitted any asynchronous close before removing the
+    // recorder, so a pre-seal recorder cannot leave a registration gap.
+    zlm::MP4Finalization::Instance().unregisterRecorder(this);
 }
 
 void MP4Recorder::createFile() {
@@ -65,8 +84,9 @@ void MP4Recorder::createFile() {
             _muxer->addTrack(track);
         }
         _full_path_tmp = full_path_tmp;
-    } catch (std::exception &ex) {
-        WarnL << ex.what();
+    } catch (const std::exception &) {
+        zlm::MP4Finalization::Instance().recordFailure();
+        WarnL << "MP4 file creation failed";
     }
 }
 
@@ -74,33 +94,76 @@ void MP4Recorder::asyncClose() {
     auto muxer = _muxer;
     auto full_path_tmp = _full_path_tmp;
     auto info = _info;
+    auto pending = zlm::MP4Finalization::Instance().beginClose();
     TraceL << "Start close tmp mp4 file: " << full_path_tmp;
-    WorkThreadPool::Instance().getExecutor()->async([muxer, full_path_tmp, info]() mutable {
-        info.time_len = muxer->getDuration() / 1000.0f;
-        // 关闭mp4可能非常耗时，所以要放在后台线程执行  [AUTO-TRANSLATED:a7378a11]
-        // Closing mp4 can be very time-consuming, so it should be executed in the background thread
-        TraceL << "Closing tmp mp4 file: " << full_path_tmp;
-        muxer->closeMP4();
-        TraceL << "Closed tmp mp4 file: " << full_path_tmp;
-        if (!full_path_tmp.empty()) {
-            // 获取文件大小  [AUTO-TRANSLATED:7b90eb41]
-            // Get file size
-            info.file_size = File::fileSize(full_path_tmp);
-            if (info.file_size < 1024) {
-                // 录像文件太小，删除之  [AUTO-TRANSLATED:923d27c3]
-                // The recording file is too small, delete it
-                File::delete_file(full_path_tmp);
-                return;
+    try {
+        WorkThreadPool::Instance().getExecutor()->async([muxer, full_path_tmp, info, pending]() mutable {
+            try {
+                info.time_len = muxer->getDuration() / 1000.0f;
+                // 关闭mp4可能非常耗时，所以要放在后台线程执行  [AUTO-TRANSLATED:a7378a11]
+                // Closing mp4 can be very time-consuming, so it should be executed in the background thread
+                TraceL << "Closing tmp mp4 file: " << full_path_tmp;
+                muxer->closeMP4();
+                TraceL << "Closed tmp mp4 file: " << full_path_tmp;
+                if (!full_path_tmp.empty()) {
+                    // 获取文件大小  [AUTO-TRANSLATED:7b90eb41]
+                    // Get file size
+                    info.file_size = File::fileSize(full_path_tmp);
+                    if (info.file_size < 1024) {
+                        // 录像文件太小，删除之  [AUTO-TRANSLATED:923d27c3]
+                        // The recording file is too small, delete it
+                        if (File::delete_file(full_path_tmp) != 0 && pending) {
+                            throw std::system_error(errno, std::generic_category(), "delete mp4");
+                        }
+                        if (pending) {
+                            pending->complete(false);
+                        }
+                        return;
+                    }
+                    // 临时文件名改成正式文件名，防止mp4未完成时被访问  [AUTO-TRANSLATED:541a6f00]
+                    // Change the temporary file name to the official file name to prevent mp4 from being accessed before completion
+                    if (::rename(full_path_tmp.data(), info.file_path.data()) != 0 && pending) {
+                        throw std::system_error(errno, std::generic_category(), "rename mp4");
+                    }
+                }
+                TraceL << "Emit mp4 record event: " << info.file_path;
+                // 触发mp4录制切片生成事件  [AUTO-TRANSLATED:9959dcd4]
+                // Trigger mp4 recording slice generation event
+                NOTICE_EMIT(BroadcastRecordMP4Args, Broadcast::kBroadcastRecordMP4, info);
+                if (pending) {
+                    pending->complete(false);
+                }
+            } catch (const std::exception &) {
+                if (pending) {
+                    pending->fail();
+                } else {
+                    throw;
+                }
+                WarnL << "MP4 finalization failed";
+            } catch (...) {
+                if (pending) {
+                    pending->fail();
+                } else {
+                    throw;
+                }
+                WarnL << "MP4 finalization failed: unknown exception";
             }
-            // 临时文件名改成正式文件名，防止mp4未完成时被访问  [AUTO-TRANSLATED:541a6f00]
-            // Change the temporary file name to the official file name to prevent access to the mp4 before it is completed
-            rename(full_path_tmp.data(), info.file_path.data());
+        });
+    } catch (const std::exception &) {
+        if (pending) {
+            pending->fail();
+        } else {
+            throw;
         }
-        TraceL << "Emit mp4 record event: " << info.file_path;
-        // 触发mp4录制切片生成事件  [AUTO-TRANSLATED:9959dcd4]
-        // Trigger mp4 recording slice generation event
-        NOTICE_EMIT(BroadcastRecordMP4Args, Broadcast::kBroadcastRecordMP4, info);
-    });
+        WarnL << "MP4 finalization dispatch failed";
+    } catch (...) {
+        if (pending) {
+            pending->fail();
+        } else {
+            throw;
+        }
+        WarnL << "MP4 finalization dispatch failed: unknown exception";
+    }
 }
 
 void MP4Recorder::closeFile() {
