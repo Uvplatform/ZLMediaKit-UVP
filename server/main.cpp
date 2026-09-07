@@ -49,6 +49,7 @@
 
 #include "System.h"
 #include "WindowsStdinControl.h"
+#include "Record/MP4Finalization.h"
 
 using namespace std;
 using namespace toolkit;
@@ -233,6 +234,7 @@ string g_ini_file;
 std::function<void()> g_reload_certificates;
 
 int start_main(int argc,char *argv[]) {
+    int shutdown_exit_code = 0;
     {
         CMD_main cmd_main;
         try {
@@ -251,6 +253,11 @@ int start_main(int argc,char *argv[]) {
         string ssl_file = cmd_main["ssl"];
         int threads = cmd_main["threads"];
         bool affinity = cmd_main["affinity"];
+#if defined(_WIN32)
+        if (cmd_main.hasKey("uvp-stdin-control")) {
+            zlm::MP4Finalization::Instance().enable();
+        }
+#endif
 
         // 设置日志  [AUTO-TRANSLATED:50372045]
         // Set log
@@ -524,12 +531,22 @@ int start_main(int argc,char *argv[]) {
             shutdown_latch.request();
         });
         if (cmd_main.hasKey("uvp-stdin-control") && !stdin_control.start()) {
-            WarnL << "stdin control unavailable; expected an inherited anonymous pipe";
+            ErrorL << "stdin control unavailable; expected an inherited anonymous pipe";
+            return 2;
         }
 #endif
         shutdown_sem.wait();
 #if defined(_WIN32)
         stdin_control.stop();
+        if (cmd_main.hasKey("uvp-stdin-control")) {
+            InfoL << "uvp-finalization-barrier-waiting";
+            if (!zlm::MP4Finalization::Instance().sealAndWait(std::chrono::seconds(30))) {
+                ErrorL << "uvp-finalization-barrier-failed";
+                shutdown_exit_code = 2;
+            } else {
+                InfoL << "uvp-finalization-barrier-complete";
+            }
+        }
 #endif
     }
     unInstallWebApi();
@@ -545,7 +562,7 @@ int start_main(int argc,char *argv[]) {
     InfoL << "程序退出中,请等待...";
     sleep(1);
     InfoL << "程序退出完毕!";
-    return 0;
+    return shutdown_exit_code;
 }
 
 #ifndef DISABLE_MAIN
