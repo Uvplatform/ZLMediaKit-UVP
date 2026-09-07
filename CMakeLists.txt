@@ -530,6 +530,14 @@ if(USE_SOLUTION_FOLDERS)
 endif()
 
 if(MSVC AND ENABLE_MSVC_MT)
+  # CMake 3.15+ stores the MSVC runtime choice as a target property. The
+  # legacy flag replacement below does not affect the generated .vcxproj, so
+  # a Release build could still depend on the VC DLL runtime. Keep the
+  # standalone Windows package self-contained and match the static vcpkg
+  # triplet used by the package build.
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.15")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "MSVC runtime library" FORCE)
+  endif()
   set(CompilerFlags
     CMAKE_CXX_FLAGS
     CMAKE_CXX_FLAGS_DEBUG
