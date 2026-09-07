@@ -119,9 +119,15 @@ inline void RegisterWindowsStdinControlOption(toolkit::OptionParser &parser) {
 class WindowsStdinControl {
 public:
     using ShutdownCallback = std::function<void()>;
+    // These hooks are used by the Windows regression test to fence lifecycle edges.
+    using BeforeReadCallback = std::function<void()>;
+    using BeforeStopCallback = std::function<void()>;
 
-    explicit WindowsStdinControl(const ShutdownCallback &on_shutdown)
-        : _on_shutdown(on_shutdown), _stopping(false), _input(INVALID_HANDLE_VALUE) {}
+    explicit WindowsStdinControl(const ShutdownCallback &on_shutdown,
+                                 const BeforeReadCallback &before_read = nullptr,
+                                 const BeforeStopCallback &before_stop = nullptr)
+        : _on_shutdown(on_shutdown), _before_read(before_read), _before_stop(before_stop), _stopping(false),
+          _input(INVALID_HANDLE_VALUE), _stop_event(nullptr) {}
 
     ~WindowsStdinControl() {
         stop();
@@ -134,8 +140,11 @@ private:
     void readLoop();
 
     ShutdownCallback _on_shutdown;
+    BeforeReadCallback _before_read;
+    BeforeStopCallback _before_stop;
     std::atomic<bool> _stopping;
     HANDLE _input;
+    HANDLE _stop_event;
     std::thread _thread;
 };
 
