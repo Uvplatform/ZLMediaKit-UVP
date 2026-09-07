@@ -9,6 +9,8 @@
  */
 
 #include <sstream>
+#include <cmath>
+#include <mutex>
 #include "Util/logger.h"
 #include "Util/onceToken.h"
 #include "Util/NoticeCenter.h"
@@ -277,25 +279,132 @@ static void reportServerExited() {
 
 // 服务器定时保活定时器  [AUTO-TRANSLATED:2bb39e50]
 // Server keep-alive timer
-static Timer::Ptr g_keepalive_timer;
-static void reportServerKeepalive() {
-    GET_CONFIG(bool, hook_enable, Hook::kEnable);
-    GET_CONFIG(string, hook_server_keepalive, Hook::kOnServerKeepalive);
-    if (!hook_enable || hook_server_keepalive.empty()) {
+struct KeepaliveConfig {
+    bool enabled = false;
+    string url;
+    float interval = 0;
+
+    bool operator==(const KeepaliveConfig &that) const {
+        return enabled == that.enabled && url == that.url && interval == that.interval;
+    }
+
+    bool active() const {
+        return enabled && !url.empty() && std::isfinite(interval) && interval > 0;
+    }
+};
+
+struct KeepaliveState {
+    std::mutex mtx;
+    Timer::Ptr timer;
+    uint64_t generation = 0;
+    bool stopped = true;
+    KeepaliveConfig config;
+};
+
+static KeepaliveState g_keepalive_state;
+
+static KeepaliveConfig readKeepaliveConfig() {
+    auto &ini = mINI::Instance();
+    KeepaliveConfig config;
+    config.enabled = ini[Hook::kEnable].as<bool>();
+    config.url = ini[Hook::kOnServerKeepalive].as<string>();
+    config.interval = ini[Hook::kAliveInterval].as<float>();
+    if (!std::isfinite(config.interval) || config.interval <= 0) {
+        config.interval = 0;
+    }
+    return config;
+}
+
+static bool keepaliveGenerationActive(uint64_t generation) {
+    lock_guard<std::mutex> lock(g_keepalive_state.mtx);
+    return !g_keepalive_state.stopped && g_keepalive_state.generation == generation &&
+           g_keepalive_state.config.active();
+}
+
+static bool dispatchKeepaliveRequest(uint64_t generation, const string &url, const ArgsType &body) {
+    // Serialize the final generation check with request dispatch. If stop/reload wins
+    // this mutex first, no stale request is started; otherwise it is already in flight.
+    lock_guard<std::mutex> lock(g_keepalive_state.mtx);
+    if (g_keepalive_state.stopped || g_keepalive_state.generation != generation ||
+        !g_keepalive_state.config.active()) {
+        return false;
+    }
+    do_http_hook(url, body, nullptr);
+    return true;
+}
+
+static void reconcileServerKeepalive() {
+    const auto next = readKeepaliveConfig();
+    Timer::Ptr old_timer;
+    uint64_t generation = 0;
+    bool should_start = false;
+
+    {
+        lock_guard<std::mutex> lock(g_keepalive_state.mtx);
+        if (g_keepalive_state.stopped) {
+            return;
+        }
+        if (g_keepalive_state.config == next && (!next.active() || g_keepalive_state.timer)) {
+            return;
+        }
+
+        g_keepalive_state.config = next;
+        generation = ++g_keepalive_state.generation;
+        old_timer = std::move(g_keepalive_state.timer);
+        should_start = next.active();
+    }
+
+    // Timer destruction can cancel a poller task; do not run it under the state mutex.
+    old_timer.reset();
+    if (!should_start) {
         return;
     }
 
-    GET_CONFIG(float, alive_interval, Hook::kAliveInterval);
-    g_keepalive_timer = std::make_shared<Timer>(alive_interval,[]() {
-        getStatisticJson([](const Value &data) mutable {
-            ArgsType body;
-            body["data"] = data;
-            // 执行hook  [AUTO-TRANSLATED:1df68201]
-            // Execute hook
-            do_http_hook(hook_server_keepalive, body, nullptr);
-        });
-        return true;
-    }, nullptr);
+    const auto url = next.url;
+    {
+        lock_guard<std::mutex> lock(g_keepalive_state.mtx);
+        if (g_keepalive_state.stopped || g_keepalive_state.generation != generation ||
+            !(g_keepalive_state.config == next)) {
+            return;
+        }
+
+        // Keep construction and installation serialized with another reload. The old
+        // timer was already destroyed outside this mutex above.
+        g_keepalive_state.timer = std::make_shared<Timer>(next.interval, [url, generation]() {
+            if (!keepaliveGenerationActive(generation)) {
+                return false;
+            }
+
+            getStatisticJson([url, generation](const Value &data) {
+                ArgsType body;
+                body["data"] = data;
+                // 执行hook  [AUTO-TRANSLATED:1df68201]
+                // Execute hook
+                dispatchKeepaliveRequest(generation, url, body);
+            });
+            return true;
+        }, nullptr);
+    }
+}
+
+static void startServerKeepalive() {
+    {
+        lock_guard<std::mutex> lock(g_keepalive_state.mtx);
+        g_keepalive_state.stopped = false;
+    }
+    reconcileServerKeepalive();
+}
+
+static void stopServerKeepalive() {
+    Timer::Ptr timer;
+    {
+        lock_guard<std::mutex> lock(g_keepalive_state.mtx);
+        g_keepalive_state.stopped = true;
+        ++g_keepalive_state.generation;
+        timer = std::move(g_keepalive_state.timer);
+    }
+    // Do not cancel a poller task while holding the state mutex.
+    timer.reset();
 }
 
 static const string kEdgeServerParam = "edge=1";
@@ -376,6 +485,12 @@ ArgsType getRecordInfo(const RecordInfo &info) {
 
 void installWebHook() {
     GET_CONFIG(bool, hook_enable, Hook::kEnable);
+
+    // Keep-alive configuration may start disabled and be enabled by a later reload.
+    // Register this listener unconditionally so every reload reconciles the timer.
+    NoticeCenter::Instance().addListener(&web_hook_tag, Broadcast::kBroadcastReloadConfig, [](BroadcastReloadConfigArgs) {
+        reconcileServerKeepalive();
+    });
 
     NoticeCenter::Instance().addListener(&web_hook_tag, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {
 #if defined(ENABLE_PYTHON)
@@ -881,11 +996,11 @@ void installWebHook() {
 
     // 定时上报保活  [AUTO-TRANSLATED:bd2364a0]
     // Report keep-alive regularly
-    reportServerKeepalive();
+    startServerKeepalive();
 }
 
 void unInstallWebHook() {
-    g_keepalive_timer.reset();
+    stopServerKeepalive();
     NoticeCenter::Instance().delListener(&web_hook_tag);
 }
 

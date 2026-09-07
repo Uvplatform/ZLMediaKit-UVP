@@ -15,6 +15,7 @@
 #include "Util/mini.h"
 #include "Util/onceToken.h"
 #include "macros.h"
+#include <cctype>
 #include <functional>
 
 namespace mediakit {
@@ -173,6 +174,27 @@ extern const std::string kBroadcastCreateMuxer;
 #define BroadcastCreateMuxerArgs MediaSinkInterface::Ptr &delegate, const MultiMediaSourceMuxer &sender
 
 #define ReloadConfigTag ((void *)(0xFF))
+
+inline bool shouldRedactReloadConfig(const std::string &key) {
+    std::string normalized = key;
+    for (auto &ch : normalized) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return normalized == "api.secret" || normalized.find("hook.on_") == 0 ||
+           normalized.find("password") != std::string::npos ||
+           normalized.find("passwd") != std::string::npos ||
+           normalized.find("secret") != std::string::npos;
+}
+
+template <typename T>
+inline void logReloadConfig(const std::string &key, const T &value) {
+    if (shouldRedactReloadConfig(key)) {
+        InfoL << "reload config:" << key << "=[redacted]";
+        return;
+    }
+    InfoL << "reload config:" << key << "=" << value;
+}
+
 #define RELOAD_KEY(arg, key)                                                                                           \
     do {                                                                                                               \
         decltype(arg) arg##_tmp = ::toolkit::mINI::Instance()[key];                                                    \
@@ -180,7 +202,7 @@ extern const std::string kBroadcastCreateMuxer;
             return;                                                                                                    \
         }                                                                                                              \
         arg = arg##_tmp;                                                                                               \
-        InfoL << "reload config:" << key << "=" << arg;                                                                \
+        ::mediakit::Broadcast::logReloadConfig(key, arg);                                                               \
     } while (0)
 
 // 监听某个配置发送变更  [AUTO-TRANSLATED:7f46b5b1]
