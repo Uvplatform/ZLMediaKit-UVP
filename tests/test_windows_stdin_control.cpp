@@ -136,6 +136,68 @@ static void test_windows_option_registration() {
 }
 
 #if defined(_WIN32)
+static void write_pipe(HANDLE output, const std::string &input) {
+    DWORD written = 0;
+    TEST_ASSERT(WriteFile(output, input.data(), static_cast<DWORD>(input.size()), &written, nullptr));
+    TEST_ASSERT(written == input.size());
+}
+
+static void test_windows_pipe_protocol() {
+    HANDLE input = INVALID_HANDLE_VALUE;
+    HANDLE output = INVALID_HANDLE_VALUE;
+    TEST_ASSERT(CreatePipe(&input, &output, nullptr, 0));
+    HANDLE previous_input = GetStdHandle(STD_INPUT_HANDLE);
+    TEST_ASSERT(SetStdHandle(STD_INPUT_HANDLE, input));
+
+    std::mutex mutex;
+    std::condition_variable condition;
+    int shutdowns = 0;
+    zlm::WindowsStdinControl control([&]() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++shutdowns;
+        condition.notify_all();
+    });
+    TEST_ASSERT(control.start());
+
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        TEST_ASSERT(!condition.wait_for(lock, std::chrono::milliseconds(100), [&]() { return shutdowns != 0; }));
+    }
+
+    write_pipe(output, "unknown\n");
+    write_pipe(output, "shutdown \n");
+    write_pipe(output, "shutdown\rX\n");
+    write_pipe(output, std::string(StdinCommandParser::kMaxFrameBytes, 'x') + "\n");
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        TEST_ASSERT(!condition.wait_for(lock, std::chrono::milliseconds(200), [&]() { return shutdowns != 0; }));
+    }
+
+    write_pipe(output, "shut");
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        TEST_ASSERT(!condition.wait_for(lock, std::chrono::milliseconds(100), [&]() { return shutdowns != 0; }));
+    }
+    write_pipe(output, "down\r\n");
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        TEST_ASSERT(condition.wait_for(lock, std::chrono::seconds(1), [&]() { return shutdowns != 0; }));
+        TEST_ASSERT(shutdowns == 1);
+    }
+
+    write_pipe(output, "shutdown\n");
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        TEST_ASSERT(!condition.wait_for(lock, std::chrono::milliseconds(100), [&]() { return shutdowns > 1; }));
+    }
+    control.stop();
+
+    TEST_ASSERT(SetStdHandle(STD_INPUT_HANDLE, previous_input));
+    CloseHandle(input);
+    CloseHandle(output);
+    std::cout << "windows_stdin_control pipe_protocol=PASS" << std::endl;
+}
+
 static void test_stop_before_read_is_bounded() {
     HANDLE input = INVALID_HANDLE_VALUE;
     HANDLE output = INVALID_HANDLE_VALUE;
@@ -214,6 +276,7 @@ int main() {
     test_repeated_stop_posts_once();
     test_windows_option_registration();
 #if defined(_WIN32)
+    test_windows_pipe_protocol();
     test_stop_before_read_is_bounded();
 #endif
     std::cout << "windows_stdin_control PASS checks=" << g_test_assertions << std::endl;
