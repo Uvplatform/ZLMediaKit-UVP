@@ -48,6 +48,7 @@
 #endif
 
 #include "System.h"
+#include "WindowsStdinControl.h"
 
 using namespace std;
 using namespace toolkit;
@@ -126,6 +127,7 @@ class CMD_main : public CMD {
 public:
     CMD_main() {
         _parser = std::make_shared<OptionParser>(nullptr);
+        zlm::RegisterWindowsStdinControlOption(*_parser);
 
 #if !defined(_WIN32)
         (*_parser) << Option('d',/*该选项简称，如果是\x00则说明无简称*/
@@ -229,6 +231,8 @@ string g_ini_file;
 
 // 加载ssl证书函数对象
 std::function<void()> g_reload_certificates;
+
+static zlm::ShutdownLatch *g_shutdown_latch = nullptr;
 
 int start_main(int argc,char *argv[]) {
     {
@@ -489,16 +493,22 @@ int start_main(int argc,char *argv[]) {
         // 设置退出信号处理函数  [AUTO-TRANSLATED:4f047770]
         // set exit signal handler
         static semaphore sem;
+        zlm::ShutdownLatch shutdown_latch(sem);
+        g_shutdown_latch = &shutdown_latch;
         signal(SIGINT, [](int) {
             InfoL << "SIGINT:exit";
             signal(SIGINT, SIG_IGN); // 设置退出信号
-            sem.post();
+            if (g_shutdown_latch) {
+                g_shutdown_latch->request();
+            }
         }); // 设置退出信号
 
         signal(SIGTERM,[](int) {
             WarnL << "SIGTERM:exit";
             signal(SIGTERM, SIG_IGN);
-            sem.post();
+            if (g_shutdown_latch) {
+                g_shutdown_latch->request();
+            }
         });
 
 #if !defined(_WIN32)
@@ -516,7 +526,19 @@ int start_main(int argc,char *argv[]) {
             ref.load(py_plugin);
         }
 #endif
+#if defined(_WIN32)
+        zlm::WindowsStdinControl stdin_control([&shutdown_latch]() {
+            shutdown_latch.request();
+        });
+        if (cmd_main.hasKey("uvp-stdin-control") && !stdin_control.start()) {
+            WarnL << "stdin control unavailable; expected an inherited anonymous pipe";
+        }
+#endif
         sem.wait();
+#if defined(_WIN32)
+        stdin_control.stop();
+#endif
+        g_shutdown_latch = nullptr;
     }
     unInstallWebApi();
     unInstallWebHook();
