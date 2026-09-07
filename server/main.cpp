@@ -232,8 +232,6 @@ string g_ini_file;
 // 加载ssl证书函数对象
 std::function<void()> g_reload_certificates;
 
-static zlm::ShutdownLatch *g_shutdown_latch = nullptr;
-
 int start_main(int argc,char *argv[]) {
     {
         CMD_main cmd_main;
@@ -492,23 +490,18 @@ int start_main(int argc,char *argv[]) {
 
         // 设置退出信号处理函数  [AUTO-TRANSLATED:4f047770]
         // set exit signal handler
-        static semaphore sem;
-        zlm::ShutdownLatch shutdown_latch(sem);
-        g_shutdown_latch = &shutdown_latch;
+        static semaphore shutdown_sem;
+        static zlm::ShutdownLatch shutdown_latch(shutdown_sem);
         signal(SIGINT, [](int) {
             InfoL << "SIGINT:exit";
             signal(SIGINT, SIG_IGN); // 设置退出信号
-            if (g_shutdown_latch) {
-                g_shutdown_latch->request();
-            }
+            shutdown_latch.request();
         }); // 设置退出信号
 
         signal(SIGTERM,[](int) {
             WarnL << "SIGTERM:exit";
             signal(SIGTERM, SIG_IGN);
-            if (g_shutdown_latch) {
-                g_shutdown_latch->request();
-            }
+            shutdown_latch.request();
         });
 
 #if !defined(_WIN32)
@@ -527,18 +520,17 @@ int start_main(int argc,char *argv[]) {
         }
 #endif
 #if defined(_WIN32)
-        zlm::WindowsStdinControl stdin_control([&shutdown_latch]() {
+        zlm::WindowsStdinControl stdin_control([]() {
             shutdown_latch.request();
         });
         if (cmd_main.hasKey("uvp-stdin-control") && !stdin_control.start()) {
             WarnL << "stdin control unavailable; expected an inherited anonymous pipe";
         }
 #endif
-        sem.wait();
+        shutdown_sem.wait();
 #if defined(_WIN32)
         stdin_control.stop();
 #endif
-        g_shutdown_latch = nullptr;
     }
     unInstallWebApi();
     unInstallWebHook();
@@ -561,5 +553,3 @@ int main(int argc,char *argv[]) {
     return start_main(argc,argv);
 }
 #endif //DISABLE_MAIN
-
-
