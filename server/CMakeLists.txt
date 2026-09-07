@@ -63,7 +63,7 @@ endif()
 if(MSVC)
   set(RESOURCE_FILE "${CMAKE_SOURCE_DIR}/resource.rc")
   set_source_files_properties(${RESOURCE_FILE} PROPERTIES LANGUAGE RC)  
-  target_sources(MediaServer PRIVATE ${RESOURCE_FILE})
+  target_sources(MediaServer PRIVATE ${RESOURCE_FILE} "${CMAKE_CURRENT_SOURCE_DIR}/windows-utf8.manifest")
 else()
   # Android, IOS, macOS ...
   # CLion, GCC ...
