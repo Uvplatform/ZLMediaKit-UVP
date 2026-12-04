@@ -46,6 +46,8 @@
 #include "Common/MediaSource.h"
 #include "Http/HttpSession.h"
 #include "Http/HttpRequester.h"
+#include "Rtsp/RtspSession.h"
+#include "Rtmp/RtmpSession.h"
 #include "Player/PlayerProxy.h"
 #include "Pusher/PusherProxy.h"
 #include "Rtp/RtpProcess.h"
@@ -117,6 +119,26 @@ static void responseApi(int code, const string &msg, const HttpSession::HttpResp
     headerOut["Content-Type"] = string("application/json; charset=") + charSet;
 
     invoker(200, headerOut, res.toStyledString());
+}
+
+// 消毒用于 HTTP 响应头 quoted-string 的用户输入：去除 CR/LF 及其它控制字符以防止响应头注入(CWE-113)，
+// 并转义双引号以防止跳出引号范围。
+// Sanitize user input intended for an HTTP response header quoted-string value: strip CR/LF and other
+// control characters to prevent response header injection (CWE-113), and escape double-quotes so the
+// value cannot break out of the quoted-string.
+static string sanitizeHeaderQuotedValue(const string &value) {
+    string ret;
+    ret.reserve(value.size());
+    for (unsigned char c : value) {
+        if (c >= 0x20 && c != 0x7f) {
+            if (c == '"') {
+                ret += '\\';
+            }
+            ret += static_cast<char>(c);
+        }
+        // CR(0x0d), LF(0x0a) and other control chars are silently dropped
+    }
+    return ret;
 }
 
 static HttpApi toApi(const function<void(API_ARGS_MAP_ASYNC)> &cb) {
@@ -391,6 +413,31 @@ void fillSockInfo(Value& val, SockInfo* info) {
     val["local_port"] = info->get_local_port();
     val["local_ip"] = info->get_local_ip();
     val["identifier"] = info->getIdentifier();
+}
+
+// 读取播放会话存活期的累计下行字节。
+// 该计数与连接断开时 on_flow_report 上报的 totalBytes 同源(各会话类内部同一个成员变量),
+// 因此存活期采样值必然 <= 断开时的最终结算值,平台侧可以安全地做增量累加。
+// 返回 false 表示该会话断开时不会以自身 identifier 上报流量(如 HLS 切片下载,
+// 其流量由 HlsMediaSource 按 cookie 聚合上报),调用方必须省略 totalBytes 字段,
+// 让平台侧能区分「不支持实时计数」与「计数为 0」,避免与聚合上报重复计数。
+static bool getAliveTotalBytes(const Session &session, uint64_t &total_bytes) {
+    if (auto rtsp = dynamic_cast<const RtspSession *>(&session)) {
+        total_bytes = rtsp->getAliveTotalBytes();
+        return true;
+    }
+    if (auto rtmp = dynamic_cast<const RtmpSession *>(&session)) {
+        total_bytes = rtmp->getAliveTotalBytes();
+        return true;
+    }
+    if (auto http = dynamic_cast<const HttpSession *>(&session)) {
+        if (!http->isLiveStream()) {
+            return false;
+        }
+        total_bytes = http->getAliveTotalBytes();
+        return true;
+    }
+    return false;
 }
 
 static Socket *getSocketFromSockInfo(SockInfo *info) {
@@ -904,6 +951,9 @@ void installWebApi() {
         CHECK_SECRET();
         Value obj;
         for (auto &pr : mINI::Instance()) {
+            if (pr.first == API::kSecret) {
+                continue;
+            }
             obj[pr.first] = (string &) pr.second;
         }
         val["data"].append(obj);
@@ -934,7 +984,8 @@ void installWebApi() {
                 continue;
 #endif
             }
-            if (pr.first == FFmpeg::kBin || pr.first == FFmpeg::kSnap) {
+            if (pr.first == FFmpeg::kBin || pr.first == FFmpeg::kSnap || pr.first == API::kDownloadRoot) {
+                // downloadRoot 决定 downloadFile 接口的可下载边界，禁止通过 setServerConfig 动态放宽，防止越权读取任意文件
                 WarnL << "Configuration named " << pr.first << " is not allowed to be set by setServerConfig api.";
                 continue;
             }
@@ -1176,6 +1227,10 @@ void installWebApi() {
                 auto &session = info.get<Session>();
                 fillSockInfo(*obj, &session);
                 (*obj)["typeid"] = toolkit::demangle(typeid(session).name());
+                uint64_t alive_total_bytes = 0;
+                if (getAliveTotalBytes(session, alive_total_bytes)) {
+                    (*obj)["totalBytes"] = (Json::UInt64)alive_total_bytes;
+                }
                 toolkit::Any ret;
                 ret.set(obj);
                 return ret;
@@ -1839,11 +1894,45 @@ void installWebApi() {
         CHECK(muxer, "get muxer from media source failed");
 
         src->getOwnerPoller()->async([=]() mutable {
+            Json::Value rtp_info(Json::objectValue);
             muxer->forEachRtpSender([&](const std::string &ssrc, const RtpSender &sender) mutable {
                 val["data"].append(ssrc);
                 val["bytesSpeed"] = (Json::UInt64)sender.getSendSpeed();
                 val["totalBytes"] = (Json::UInt64)sender.getSendTotalBytes();
+                uint16_t seq = 0;
+                uint32_t rtptime = 0;
+                if (sender.getFirstRtpInfo(seq, rtptime)) {
+                    Json::Value info(Json::objectValue);
+                    info["seq"] = (Json::UInt)seq;
+                    info["rtptime"] = (Json::UInt)rtptime;
+                    rtp_info[ssrc] = info;
+                }
             });
+            if (!rtp_info.empty()) {
+                val["rtp_info"] = rtp_info;
+            }
+            invoker(200, headerOut, val.toStyledString());
+        });
+    });
+
+    // Reset the first-packet sample for one sender.  The existing sender list
+    // response remains backward compatible; this endpoint is used before a
+    // seek/resume so the next observed packet is tied to the new position.
+    api_regist("/index/api/resetRtpSenderInfo",[](API_ARGS_MAP_ASYNC){
+        CHECK_SECRET();
+        CHECK_ARGS("vhost", "app", "stream", "ssrc");
+
+        auto src = MediaSource::find(allArgs["vhost"], allArgs["app"], allArgs["stream"]);
+        if (!src) {
+            throw ApiRetException("can not find the source stream", API::NotFound);
+        }
+        auto muxer = src->getMuxer();
+        CHECK(muxer, "get muxer from media source failed");
+        src->getOwnerPoller()->async([=]() mutable {
+            if (!muxer->resetRtpSenderInfo(allArgs["ssrc"])) {
+                val["code"] = API::OtherFailed;
+                val["msg"] = "resetRtpSenderInfo failed";
+            }
             invoker(200, headerOut, val.toStyledString());
         });
     });
@@ -2503,6 +2592,10 @@ void installWebApi() {
         auto vec = toolkit::split(str, ";");
         for (auto &item : vec) {
             auto root = File::absolutePath("", item, true);
+            // 统一规范为以 '/' 结尾的目录边界，避免 www_secret 之类同级目录被 www 前缀误匹配（路径边界混淆）
+            if (root.empty() || root.back() != '/') {
+                root.push_back('/');
+            }
             ret.emplace(std::move(root));
         }
         return ret;
@@ -2518,6 +2611,7 @@ void installWebApi() {
         }
         bool safe = false;
         for (auto &root : download_roots) {
+            // download_roots 中的 root 均以 '/' 结尾，此处按目录边界匹配，杜绝前缀混淆
             if (start_with(file_path, root)) {
                 safe = true;
                 break;
@@ -2537,7 +2631,12 @@ void installWebApi() {
                 StrCaseMap res_header;
                 auto save_name = allArgs["save_name"];
                 if (!save_name.empty()) {
-                    res_header.emplace("Content-Disposition", "attachment;filename=\"" + save_name + "\"");
+                    // 消毒后再拼入 Content-Disposition，防止响应头注入(CWE-113)
+                    // Sanitize before embedding into Content-Disposition to prevent header injection (CWE-113)
+                    auto safe_name = sanitizeHeaderQuotedValue(save_name);
+                    if (!safe_name.empty()) {
+                        res_header.emplace("Content-Disposition", "attachment;filename=\"" + safe_name + "\"");
+                    }
                 }
                 invoker.responseFile(allArgs.parser.getHeader(), res_header, allArgs["file_path"]);
             }
@@ -2735,6 +2834,7 @@ void installWebApi() {
     api_regist("/index/api/pauseStream", [](API_ARGS_JSON_ASYNC) {
         CHECK_SECRET();
         CHECK_ARGS("vhost", "app", "stream");
+        bool pause = allArgs["pause"].empty() ? true : allArgs["pause"].as<bool>();
         
         std::string vhost = allArgs["vhost"];
         std::string app = allArgs["app"];
@@ -2749,7 +2849,7 @@ void installWebApi() {
         }
         
         player_proxy->getPoller()->async([=]() mutable {
-            player_proxy->MediaPlayer::pause(true);
+            player_proxy->MediaPlayer::pause(pause);
             val["result"] = 0;
             val["msg"] = "success";
             val["code"] = API::Success;

@@ -9,6 +9,7 @@
  */
 
 #include "WebRtcPlayer.h"
+#include <stdexcept>
 
 #include "Common/config.h"
 #include "Extension/Factory.h"
@@ -206,6 +207,8 @@ void WebRtcPlayer::onStartWebRTC() {
         return;
     }
     WebRtcTransportImp::onStartWebRTC();
+    setOriginRtpSdp(playSrc->getSdp());
+
     if (canSendRtp()) {
         playSrc->pause(false);
         _reader = playSrc->getRing()->attach(getPoller(), true);
@@ -222,14 +225,12 @@ void WebRtcPlayer::onStartWebRTC() {
                 return;
             }
 
-            if (strong_self->_send_config_frames_once && !pkt->empty()) {
-                const auto &first_rtp = pkt->front();
-                strong_self->sendConfigFrames(first_rtp);
-                strong_self->_send_config_frames_once = false;
-            }
-
             size_t i = 0;
             pkt->for_each([&](const RtpPacket::Ptr &rtp) {
+                if (strong_self->_send_config_frames_once && rtp->type == TrackVideo) {
+                    strong_self->sendConfigFrames(rtp);
+                    strong_self->_send_config_frames_once = false;
+                }
                 if (strong_self->_bfliter_flag) {
                     if (TrackVideo == rtp->type && strong_self->_is_h264) {
                         auto rtp_filter = strong_self->_bfilter->processPacket(rtp);
@@ -326,7 +327,14 @@ void WebRtcPlayer::sendConfigFrames(const RtpPacket::Ptr &packet) {
 
     auto seq = packet->getSeq() - frames.size();
     for (const auto &frame : frames) {
-        auto rtp = encoder->getRtpInfo().makeRtp(TrackVideo, frame->data() + frame->prefixSize(), frame->size() - frame->prefixSize(), false, 0);
+        RtpPacket::Ptr rtp;
+        try {
+            rtp = encoder->getRtpInfo().makeRtp(TrackVideo, frame->data() + frame->prefixSize(), frame->size() - frame->prefixSize(), false, 0);
+        } catch (const std::length_error &ex) {
+            WarnL << "Skipping oversized WebRTC config frame: " << ex.what();
+            ++seq;
+            continue;
+        }
         auto header = rtp->getHeader();
         header->seq = htons(seq++);
         header->stamp = htonl(packet->getStamp());
