@@ -44,10 +44,11 @@ set(GATING_TESTS
   test_amf
   test_hls_cookie_data
   test_hls_playback_auth
-  test_rtp_sender_first_rtp_info
+  test_http_cookie_path_bounds
   test_media_source_tracks
   test_rtcp_xr_bounds
   test_rtmp_audio_bounds
+  test_rtp_sender_first_rtp_info
   test_rtp_session_bounds
   test_sortor
   test_stun_attribute_bounds
