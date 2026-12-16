@@ -301,6 +301,155 @@ extern std::vector<size_t> getBlockTypeSize();
 extern uint64_t getTotalMemBlockByType(int type);
 extern uint64_t getThisThreadMemBlockByType(int type) ;
 
+// ===== UVP fork: 存储目录探针 /index/api/checkDir ==========================
+// 平台在界面上放开 protocol.mp4_save_path / api.snapRoot 这两项路径配置前，
+// 必须确认目标目录在 MediaServer 所在机器上真实可用（跨机部署时平台自己
+// stat 不到对端磁盘，权限也取决于 MediaServer 的运行用户）。
+// 本接口只返回事实，不修改任何 ZLM 配置；create=1 时才允许自动建缺失目录。
+// 返回字段：
+//   ok               路径可用于落盘（合法 + 存在/已创建 + 是目录 + 可写）
+//   path             规范化后的绝对路径（平台回写配置时用这个值）
+//   exists/created   检查前是否已存在 / 是否本次新建
+//   is_dir/writable  是否目录 / 实测可写（真实建临时文件再删，不只看权限位）
+//   under_exe_dir    是否落在程序目录内（升级会被删，平台应拒绝）
+//   in_download_root 是否在 [api] downloadRoot 覆盖范围内（录像文件可被
+//                    downloadFile 读取的前提；口径与 downloadFile 校验一致）
+//   reason           失败原因（中文，可直接展示）
+static string normalizeStoragePath(const string &raw, string &err) {
+    auto path = raw;
+    auto begin = path.find_first_not_of(" \t\r\n");
+    if (begin == string::npos) {
+        err = "路径不能为空";
+        return "";
+    }
+    auto end = path.find_last_not_of(" \t\r\n");
+    path = path.substr(begin, end - begin + 1);
+    if (path.size() > 1024) {
+        err = "路径过长（最多 1024 字符）";
+        return "";
+    }
+    if (path.find('\0') != string::npos) {
+        err = "路径包含非法字符";
+        return "";
+    }
+#ifdef _WIN32
+    std::replace(path.begin(), path.end(), '\\', '/');
+    bool is_abs = (path.size() >= 3 && isalpha((unsigned char)path[0]) && path[1] == ':' && path[2] == '/');
+    if (path.size() >= 2 && path[0] == '/' && path[1] == '/') {
+        err = "不支持网络共享路径，请使用本地盘符路径";
+        return "";
+    }
+#else
+    bool is_abs = !path.empty() && path[0] == '/';
+#endif
+    if (!is_abs) {
+        err = "必须是绝对路径";
+        return "";
+    }
+    vector<string> parts;
+    for (auto &seg : toolkit::split(path, "/")) {
+        if (seg.empty() || seg == ".") {
+            continue;
+        }
+        if (seg == "..") {
+            err = "路径不能包含 ..";
+            return "";
+        }
+        parts.emplace_back(seg);
+    }
+#ifdef _WIN32
+    if (parts.size() < 2) {
+        err = "不能使用盘符根目录";
+        return "";
+    }
+    string normalized = parts[0];
+    for (size_t i = 1; i < parts.size(); ++i) {
+        normalized += "/" + parts[i];
+    }
+    return normalized;
+#else
+    if (parts.empty()) {
+        err = "不能使用根目录";
+        return "";
+    }
+    string normalized;
+    for (auto &seg : parts) {
+        normalized += "/" + seg;
+    }
+    return normalized;
+#endif
+}
+
+static bool storagePathUnderDir(const string &path, const string &dir) {
+    if (dir.empty() || path.empty()) {
+        return false;
+    }
+    auto prefix = dir;
+    if (prefix.back() != '/') {
+        prefix.push_back('/');
+    }
+    auto candidate = path + "/";
+#ifdef _WIN32
+    auto lower = [](string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
+        return s;
+    };
+    prefix = lower(prefix);
+    candidate = lower(candidate);
+#endif
+    return candidate.size() >= prefix.size() && candidate.compare(0, prefix.size(), prefix) == 0;
+}
+
+static bool storagePathInDownloadRoot(const string &path) {
+    GET_CONFIG(string, download_root, API::kDownloadRoot);
+    for (auto &raw : toolkit::split(download_root, ";")) {
+        auto begin = raw.find_first_not_of(" \t\r\n");
+        if (begin == string::npos) {
+            continue;
+        }
+        auto end = raw.find_last_not_of(" \t\r\n");
+        auto item = raw.substr(begin, end - begin + 1);
+#ifdef _WIN32
+        std::replace(item.begin(), item.end(), '\\', '/');
+#endif
+        // 与 downloadFile 的 download_roots 走同一个 absolutePath 口径（相对路径按 exeDir 解析）
+        auto root = File::absolutePath("", item, true);
+        if (root.empty()) {
+            continue;
+        }
+        if (root.back() != '/') {
+            root.push_back('/');
+        }
+        auto candidate = path + "/";
+#ifdef _WIN32
+        auto lower = [](string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
+            return s;
+        };
+        root = lower(root);
+        candidate = lower(candidate);
+#endif
+        if (candidate.size() >= root.size() && candidate.compare(0, root.size(), root) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool storageDirWritable(const string &dir, string &err) {
+    static std::atomic<uint64_t> seq{ 0 };
+    auto probe = dir + "/.uvp-write-test-" + std::to_string((uint64_t)::time(NULL)) + "-" + std::to_string(++seq);
+    auto fp = fopen(probe.c_str(), "wb");
+    if (!fp) {
+        err = "目录不可写（无写入权限或磁盘只读）";
+        return false;
+    }
+    fputc('x', fp);
+    fclose(fp);
+    remove(probe.c_str());
+    return true;
+}
+
 static void *web_api_tag = nullptr;
 
 static inline void addHttpListener(){
@@ -1002,6 +1151,69 @@ void installWebApi() {
             ini.dumpFile(g_ini_file);
         }
         val["changed"] = changed;
+    });
+
+    // 存储目录探针（UVP fork）：给平台放开 protocol.mp4_save_path / api.snapRoot 用。
+    // 只返回检查事实，不写配置；传 create=1 时自动创建缺失目录。
+    api_regist("/index/api/checkDir", [](API_ARGS_MAP) {
+        CHECK_SECRET();
+        CHECK_ARGS("path");
+        bool create = allArgs["create"] == "1" || allArgs["create"] == "true";
+        Json::Value data;
+        data["ok"] = false;
+        data["path"] = "";
+        data["exists"] = false;
+        data["created"] = false;
+        data["is_dir"] = false;
+        data["writable"] = false;
+        data["under_exe_dir"] = false;
+        data["in_download_root"] = false;
+        data["reason"] = "";
+
+        string err;
+        auto path = normalizeStoragePath(allArgs["path"], err);
+        if (path.empty()) {
+            data["reason"] = err;
+            val["data"] = data;
+            return;
+        }
+        data["path"] = path;
+        data["under_exe_dir"] = storagePathUnderDir(path, exeDir());
+        data["in_download_root"] = storagePathInDownloadRoot(path);
+
+        bool exists = File::is_dir(path);
+        data["exists"] = exists;
+        if (!exists) {
+            if (File::fileExist(path)) {
+                data["reason"] = "目标路径已存在但不是目录";
+                val["data"] = data;
+                return;
+            }
+            if (!create) {
+                data["reason"] = "目录不存在";
+                val["data"] = data;
+                return;
+            }
+            // ⛔ File::create_path 只创建以 '/' 结尾的路径分量（最后一段没带 '/' 会被跳过）
+            if (!File::create_path(path + "/", 0777) || !File::is_dir(path)) {
+                data["reason"] = "创建目录失败，请检查上级目录是否存在且可写";
+                val["data"] = data;
+                return;
+            }
+            data["created"] = true;
+            exists = true;
+            data["exists"] = true;
+        }
+        data["is_dir"] = true;
+        string write_err;
+        if (!storageDirWritable(path, write_err)) {
+            data["reason"] = write_err;
+            val["data"] = data;
+            return;
+        }
+        data["writable"] = true;
+        data["ok"] = true;
+        val["data"] = data;
     });
 
 
