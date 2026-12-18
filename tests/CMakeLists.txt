@@ -50,6 +50,7 @@ set(GATING_TESTS
   test_rtmp_audio_bounds
   test_rtp_sender_first_rtp_info
   test_rtp_session_bounds
+  test_rtp_reassembly_bounds
   test_sortor
   test_stun_attribute_bounds
   test_webrtc_regression)
