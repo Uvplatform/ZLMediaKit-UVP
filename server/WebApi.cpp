@@ -9,6 +9,16 @@
  */
 
 #include <atomic>
+#include <cerrno>
+#include <fcntl.h>
+#include <mutex>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <dirent.h>
+#include <limits.h>
+#include <unistd.h>
+#endif
 #include <exception>
 #include <sys/stat.h>
 #include <math.h>
@@ -314,7 +324,9 @@ extern uint64_t getThisThreadMemBlockByType(int type) ;
 //   under_exe_dir    是否落在程序目录内（升级会被删，平台应拒绝）
 //   in_download_root 是否在 [api] downloadRoot 覆盖范围内（录像文件可被
 //                    downloadFile 读取的前提；口径与 downloadFile 校验一致）
-//   reason           失败原因（中文，可直接展示）
+//   can_create       目标不存在，最近的已有上级目录通过写入测试
+//   can_add_download_root 允许显式确认追加该专用空目录
+//   reason/root_reason 目录检查失败原因 / 无法自动加入下载范围的原因
 static string normalizeStoragePath(const string &raw, string &err) {
     auto path = raw;
     auto begin = path.find_first_not_of(" \t\r\n");
@@ -328,7 +340,8 @@ static string normalizeStoragePath(const string &raw, string &err) {
         err = "路径过长（最多 1024 字符）";
         return "";
     }
-    if (path.find('\0') != string::npos) {
+    if (path.find(';') != string::npos || path.find("..") != string::npos ||
+        any_of(path.begin(), path.end(), [](unsigned char ch) { return ch < 32 || ch == 127; })) {
         err = "路径包含非法字符";
         return "";
     }
@@ -351,13 +364,15 @@ static string normalizeStoragePath(const string &raw, string &err) {
         if (seg.empty() || seg == ".") {
             continue;
         }
-        if (seg == "..") {
-            err = "路径不能包含 ..";
-            return "";
-        }
         parts.emplace_back(seg);
     }
 #ifdef _WIN32
+    for (size_t i = 1; i < parts.size(); ++i) {
+        if (parts[i].find(':') != string::npos || parts[i].back() == '.' || parts[i].back() == ' ') {
+            err = "路径包含无效的 Windows 目录名";
+            return "";
+        }
+    }
     if (parts.size() < 2) {
         err = "不能使用盘符根目录";
         return "";
@@ -400,54 +415,243 @@ static bool storagePathUnderDir(const string &path, const string &dir) {
     return candidate.size() >= prefix.size() && candidate.compare(0, prefix.size(), prefix) == 0;
 }
 
-static bool storagePathInDownloadRoot(const string &path) {
-    GET_CONFIG(string, download_root, API::kDownloadRoot);
-    for (auto &raw : toolkit::split(download_root, ";")) {
-        auto begin = raw.find_first_not_of(" \t\r\n");
-        if (begin == string::npos) {
-            continue;
-        }
-        auto end = raw.find_last_not_of(" \t\r\n");
-        auto item = raw.substr(begin, end - begin + 1);
+// Both the probe and downloadFile must agree on separators and directory boundaries.
+static string storageDownloadRootFor(const string &path) {
+    GET_CONFIG_FUNC(std::set<std::string>, roots, API::kDownloadRoot, [](const string &str) {
+        set<string> ret;
+        for (auto item : toolkit::split(str, ";")) {
+            item = trim(item);
+            if (item.empty()) continue;
 #ifdef _WIN32
-        std::replace(item.begin(), item.end(), '\\', '/');
+            std::replace(item.begin(), item.end(), '\\', '/');
 #endif
-        // 与 downloadFile 的 download_roots 走同一个 absolutePath 口径（相对路径按 exeDir 解析）
-        auto root = File::absolutePath("", item, true);
-        if (root.empty()) {
-            continue;
+            auto root = File::absolutePath("", item, true);
+            if (root.empty()) continue;
+            if (root.back() != '/') root.push_back('/');
+            ret.emplace(std::move(root));
         }
-        if (root.back() != '/') {
-            root.push_back('/');
-        }
-        auto candidate = path + "/";
-#ifdef _WIN32
-        auto lower = [](string s) {
-            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
-            return s;
-        };
-        root = lower(root);
-        candidate = lower(candidate);
-#endif
-        if (candidate.size() >= root.size() && candidate.compare(0, root.size(), root) == 0) {
-            return true;
-        }
+        return ret;
+    });
+    // Prefer the most specific configured alias when historical roots overlap.
+    string match;
+    for (const auto &root : roots) {
+        if (root.size() > match.size() && storagePathUnderDir(path, root)) match = root;
     }
-    return false;
+    return match;
 }
 
+// Directory probes run as MediaServer. Preserve errno at the failing syscall.
+static string storageError(const string &operation, int code) {
+    switch (code) {
+        case EACCES:
+        case EPERM:
+#ifdef _WIN32
+            return operation + "失败，权限不足，请为媒体服务运行用户授予目录访问和写入权限";
+#else
+            return operation + "失败，权限不足。请为媒体服务用户（UID " + to_string(geteuid()) + "）授予目录访问和写入权限";
+#endif
+        case EROFS: return operation + "失败，文件系统只读，请检查挂载方式";
+        case ENOSPC: return operation + "失败，磁盘空间或可用文件节点不足";
+#ifdef EDQUOT
+        case EDQUOT: return operation + "失败，磁盘配额已用完";
+#endif
+        case ENOTDIR: return operation + "失败，路径中有同名文件";
+        case ENOENT: return operation + "失败，目录或挂载点不存在";
+        case ENAMETOOLONG: return operation + "失败，路径或目录名过长";
+        default: return operation + "失败（系统错误 " + to_string(code) + "）";
+    }
+}
+
+// Never truncate an existing file. Check write, flush (close) and cleanup.
 static bool storageDirWritable(const string &dir, string &err) {
-    static std::atomic<uint64_t> seq{ 0 };
-    auto probe = dir + "/.uvp-write-test-" + std::to_string((uint64_t)::time(NULL)) + "-" + std::to_string(++seq);
-    auto fp = fopen(probe.c_str(), "wb");
-    if (!fp) {
-        err = "目录不可写（无写入权限或磁盘只读）";
+    auto probe = dir + "/.uvp-write-test-" + makeRandStr(20);
+#ifdef _WIN32
+    auto fd = _open(probe.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    auto fd = open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+    if (fd < 0) {
+        err = storageError("创建测试文件", errno);
         return false;
     }
-    fputc('x', fp);
-    fclose(fp);
-    remove(probe.c_str());
-    return true;
+#ifdef _WIN32
+    int failure = _write(fd, "x", 1) == 1 ? 0 : (errno ? errno : EIO);
+    if (_close(fd) && !failure) failure = errno;
+#else
+    int failure = write(fd, "x", 1) == 1 ? 0 : (errno ? errno : EIO);
+    if (close(fd) && !failure) failure = errno;
+#endif
+    if (remove(probe.c_str()) && !failure) {
+        err = storageError("清理测试文件", errno);
+        return false;
+    }
+    if (failure) err = storageError("写入测试文件", failure);
+    return !failure;
+}
+
+// Do not grant access to pre-existing files, hidden files, or linked trees.
+static bool emptyStorageDir(const string &path) {
+#ifdef _WIN32
+    WIN32_FIND_DATAA entry;
+    HANDLE handle = FindFirstFileA((path + "/*").c_str(), &entry);
+    if (handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool empty = true;
+    do {
+        string name = entry.cFileName;
+        if (name != "." && name != "..") { empty = false; break; }
+    } while (FindNextFileA(handle, &entry));
+    empty = empty && GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(handle);
+#else
+    auto dir = opendir(path.c_str());
+    if (!dir) return false;
+    bool empty = true;
+    errno = 0;
+    while (auto entry = readdir(dir)) {
+        string name = entry->d_name;
+        if (name != "." && name != "..") { empty = false; break; }
+    }
+    empty = empty && errno == 0;
+    closedir(dir);
+#endif
+    return empty;
+}
+
+static bool storagePathHasLink(const string &path, size_t start = 0) {
+    // Preserve downloadFile's normal not-found response for missing files.
+    const bool download = start != 0;
+#ifdef _WIN32
+    if (!start) start = 3;
+#else
+    if (!start) start = 1;
+#endif
+    for (;;) {
+        auto pos = path.find('/', start);
+        auto part = path.substr(0, pos);
+#ifdef _WIN32
+        auto attrs = GetFileAttributesA(part.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            auto code = GetLastError();
+            return !download || (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND);
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) return true;
+#else
+        struct stat info;
+        if (lstat(part.c_str(), &info)) return !download || errno != ENOENT;
+        if (S_ISLNK(info.st_mode)) return true;
+#endif
+        if (pos == string::npos) return false;
+        start = pos + 1;
+    }
+}
+
+static string storageParent(const string &path) {
+    auto pos = path.rfind('/');
+#ifdef _WIN32
+    if (pos == 2) return path.substr(0, 3);
+#endif
+    return pos == 0 ? "/" : path.substr(0, pos);
+}
+
+static Json::Value inspectStorageDir(const string &raw, bool create) {
+    Json::Value data;
+    for (auto field : {"ok", "exists", "created", "is_dir", "writable", "under_exe_dir",
+                       "in_download_root", "can_create", "can_add_download_root"}) data[field] = false;
+    data["reason"] = "";
+    string err;
+    auto path = normalizeStoragePath(raw, err);
+    data["path"] = path;
+    auto fail = [&](const string &why) {
+        data["reason"] = why;
+        return data;
+    };
+    if (path.empty()) return fail(err);
+    bool under_exe = storagePathUnderDir(path, exeDir());
+    data["under_exe_dir"] = under_exe;
+    data["in_download_root"] = !storageDownloadRootFor(path).empty();
+    if (under_exe) return fail("不能位于媒体程序目录内，请使用独立目录");
+    auto dir = path;
+    vector<string> missing;
+    struct stat info;
+    while (stat(dir.c_str(), &info)) {
+        if (errno != ENOENT) return fail(storageError("检查目录", errno));
+        auto parent = storageParent(dir);
+        if (parent == dir) return fail("盘符或挂载点不存在");
+        missing.emplace_back(dir);
+        dir = parent;
+    }
+    if ((info.st_mode & S_IFMT) != S_IFDIR) return fail("目标路径或上级路径已存在但不是目录");
+#ifndef _WIN32
+    char resolved[PATH_MAX];
+    if (!realpath(dir.c_str(), resolved)) return fail(storageError("解析目录", errno));
+    if (storagePathUnderDir(resolved, exeDir())) {
+        data["under_exe_dir"] = true;
+        return fail("不能位于媒体程序目录内，请使用独立目录");
+    }
+#endif
+    if (create) {
+        for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+#ifdef _WIN32
+            auto rc = _mkdir(it->c_str());
+#else
+            auto rc = mkdir(it->c_str(), 0750);
+#endif
+            if (rc && errno != EEXIST) {
+                auto code = errno;
+                return fail(storageError("创建目录 " + *it, code));
+            }
+            if (!File::is_dir(*it)) return fail("创建后无法打开目录，请检查目录访问权限");
+            if (!rc && *it == path) data["created"] = true;
+        }
+        dir = path;
+    }
+    bool exists = dir == path;
+    data["exists"] = exists;
+    data["is_dir"] = exists;
+    if (!storageDirWritable(dir, err)) return fail(exists ? err : "上级目录 " + dir + " " + err);
+    data["writable"] = exists;
+    data["can_create"] = !exists;
+    data["ok"] = exists;
+    if (!data["in_download_root"].asBool()) {
+        if (storagePathHasLink(dir)) {
+            data["root_reason"] = "自动加入下载范围的录像目录不能经过符号链接或重解析点";
+        } else if (exists && !emptyStorageDir(path)) {
+            data["root_reason"] = "新下载根必须是专用空目录，请选择空子目录或由管理员配置下载根";
+        } else {
+            data["can_add_download_root"] = true;
+        }
+    }
+    return data;
+}
+
+static std::recursive_mutex storageConfigMutex;
+
+// Write the complete configuration before publishing either path to readers.
+static void persistStorageConfig(const mINI &next) {
+    auto target = g_ini_file;
+#ifndef _WIN32
+    char resolved[PATH_MAX];
+    if (realpath(target.c_str(), resolved)) target = resolved;
+#endif
+    auto tmp = target + ".uvp-" + makeRandStr(20);
+    auto content = next.dump();
+#ifdef _WIN32
+    auto fp = fopen(tmp.c_str(), "wbx");
+#else
+    auto fd = open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    auto fp = fd < 0 ? nullptr : fdopen(fd, "wb");
+    if (fd >= 0 && !fp) { close(fd); remove(tmp.c_str()); }
+#endif
+    if (!fp) throw InvalidArgsException("无法创建媒体配置临时文件，请检查配置目录权限");
+    bool ok = fwrite(content.data(), 1, content.size(), fp) == content.size();
+    if (fclose(fp)) ok = false;
+#ifdef _WIN32
+    if (ok && MoveFileExA(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+#else
+    if (ok && rename(tmp.c_str(), target.c_str()) == 0) return;
+#endif
+    remove(tmp.c_str());
+    throw InvalidArgsException("媒体配置写入失败，请检查配置目录权限及磁盘空间");
 }
 
 static void *web_api_tag = nullptr;
@@ -1098,6 +1302,7 @@ void installWebApi() {
     // Test url http://127.0.0.1/index/api/getServerConfig
     api_regist("/index/api/getServerConfig",[](API_ARGS_MAP){
         CHECK_SECRET();
+        lock_guard<recursive_mutex> lock(storageConfigMutex);
         Value obj;
         for (auto &pr : mINI::Instance()) {
             if (pr.first == API::kSecret) {
@@ -1116,39 +1321,49 @@ void installWebApi() {
     // You can also pass parameters through http post method, you can pass parameters through application/x-www-form-urlencoded or application/json methods
     api_regist("/index/api/setServerConfig",[](API_ARGS_MAP){
         CHECK_SECRET();
+        lock_guard<recursive_mutex> lock(storageConfigMutex);
         auto &ini = mINI::Instance();
-        int changed = API::Success;
+        auto next = ini;
+        int changed = 0;
+        bool storage = false;
         for (auto &pr : allArgs.args) {
-            if (ini.find(pr.first) == ini.end()) {
-#if 1
-                // 没有这个key  [AUTO-TRANSLATED:d6855e02]
-                // This key does not exist
-                continue;
-#else
-                // 新增配置选项,为了动态添加多个ffmpeg cmd 模板  [AUTO-TRANSLATED:0f977fcd]
-                // Add configuration options to dynamically add multiple ffmpeg cmd templates
-                ini[pr.first] = pr.second;
-                // 防止changed变化  [AUTO-TRANSLATED:f8ad7e59]
-                // Prevent changed changes
-                continue;
-#endif
+            if (!ini.count(pr.first) || pr.first == "uvp.addRecordingRoot") continue;
+            // Never accept a caller-supplied download allowlist.
+            if (pr.first == FFmpeg::kBin || pr.first == FFmpeg::kSnap || pr.first == API::kDownloadRoot) continue;
+            string value = pr.second;
+            if (value.find_first_of("\r\n") != string::npos || value.find('\0') != string::npos) {
+                throw InvalidArgsException("配置值包含非法控制字符");
             }
-            if (pr.first == FFmpeg::kBin || pr.first == FFmpeg::kSnap || pr.first == API::kDownloadRoot) {
-                // downloadRoot 决定 downloadFile 接口的可下载边界，禁止通过 setServerConfig 动态放宽，防止越权读取任意文件
-                WarnL << "Configuration named " << pr.first << " is not allowed to be set by setServerConfig api.";
-                continue;
+            if (pr.first == Protocol::kMP4SavePath || pr.first == API::kSnapRoot) {
+                storage = true;
+                auto result = inspectStorageDir(value, false);
+                if (!result["ok"].asBool()) throw InvalidArgsException("请重新检测存储目录，目录不存在或不可写");
+                value = result["path"].asString();
+                if (pr.first == Protocol::kMP4SavePath && !result["in_download_root"].asBool()) {
+                    if (allArgs["uvp.addRecordingRoot"] != "1" || !result["can_add_download_root"].asBool()) {
+                        throw InvalidArgsException("请重新检测录像目录并确认加入下载范围");
+                    }
+                    auto snap = File::absolutePath("", next[API::kSnapRoot], true);
+                    if (storagePathUnderDir(snap, value)) {
+                        throw InvalidArgsException("新录像下载范围不能包含抓图缓存目录");
+                    }
+                    auto &roots = next[API::kDownloadRoot];
+                    if (!roots.empty() && roots.back() != ';') roots += ";";
+                    roots += value;
+                    ++changed;
+                }
             }
-            if (ini[pr.first] == pr.second) {
-                continue;
-            }
-            ini[pr.first] = pr.second;
-            // 替换成功  [AUTO-TRANSLATED:b5d4fec1]
-            // Replacement successful
+            if (ini[pr.first] == value) continue;
+            next[pr.first] = value;
             ++changed;
         }
         if (changed > 0) {
+            if (storage) persistStorageConfig(next);
+            for (auto &pr : next) {
+                if (ini[pr.first] != pr.second) ini[pr.first] = pr.second;
+            }
             NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
-            ini.dumpFile(g_ini_file);
+            if (!storage) ini.dumpFile(g_ini_file);
         }
         val["changed"] = changed;
     });
@@ -1159,61 +1374,8 @@ void installWebApi() {
         CHECK_SECRET();
         CHECK_ARGS("path");
         bool create = allArgs["create"] == "1" || allArgs["create"] == "true";
-        Json::Value data;
-        data["ok"] = false;
-        data["path"] = "";
-        data["exists"] = false;
-        data["created"] = false;
-        data["is_dir"] = false;
-        data["writable"] = false;
-        data["under_exe_dir"] = false;
-        data["in_download_root"] = false;
-        data["reason"] = "";
-
-        string err;
-        auto path = normalizeStoragePath(allArgs["path"], err);
-        if (path.empty()) {
-            data["reason"] = err;
-            val["data"] = data;
-            return;
-        }
-        data["path"] = path;
-        data["under_exe_dir"] = storagePathUnderDir(path, exeDir());
-        data["in_download_root"] = storagePathInDownloadRoot(path);
-
-        bool exists = File::is_dir(path);
-        data["exists"] = exists;
-        if (!exists) {
-            if (File::fileExist(path)) {
-                data["reason"] = "目标路径已存在但不是目录";
-                val["data"] = data;
-                return;
-            }
-            if (!create) {
-                data["reason"] = "目录不存在";
-                val["data"] = data;
-                return;
-            }
-            // ⛔ File::create_path 只创建以 '/' 结尾的路径分量（最后一段没带 '/' 会被跳过）
-            if (!File::create_path(path + "/", 0777) || !File::is_dir(path)) {
-                data["reason"] = "创建目录失败，请检查上级目录是否存在且可写";
-                val["data"] = data;
-                return;
-            }
-            data["created"] = true;
-            exists = true;
-            data["exists"] = true;
-        }
-        data["is_dir"] = true;
-        string write_err;
-        if (!storageDirWritable(path, write_err)) {
-            data["reason"] = write_err;
-            val["data"] = data;
-            return;
-        }
-        data["writable"] = true;
-        data["ok"] = true;
-        val["data"] = data;
+        lock_guard<recursive_mutex> lock(storageConfigMutex);
+        val["data"] = inspectStorageDir(allArgs["path"], create);
     });
 
 
@@ -2799,37 +2961,23 @@ void installWebApi() {
     });
 #endif
 
-    GET_CONFIG_FUNC(std::set<std::string>, download_roots, API::kDownloadRoot, [](const string &str) -> std::set<std::string> {
-        std::set<std::string> ret;
-        auto vec = toolkit::split(str, ";");
-        for (auto &item : vec) {
-            auto root = File::absolutePath("", item, true);
-            // 统一规范为以 '/' 结尾的目录边界，避免 www_secret 之类同级目录被 www 前缀误匹配（路径边界混淆）
-            if (root.empty() || root.back() != '/') {
-                root.push_back('/');
-            }
-            ret.emplace(std::move(root));
-        }
-        return ret;
-    });
-
     api_regist("/index/api/downloadFile", [](API_ARGS_MAP_ASYNC) {
         CHECK_ARGS("file_path");
         auto file_path = allArgs["file_path"];
-
-        if (file_path.find("..") != std::string::npos) {
+#ifdef _WIN32
+        std::replace(file_path.begin(), file_path.end(), '\\', '/');
+#endif
+        if (file_path.find("..") != std::string::npos || file_path.find('\0') != string::npos) {
             invoker(401, StrCaseMap{}, "You can not access parent directory");
             return;
         }
-        bool safe = false;
-        for (auto &root : download_roots) {
-            // download_roots 中的 root 均以 '/' 结尾，此处按目录边界匹配，杜绝前缀混淆
-            if (start_with(file_path, root)) {
-                safe = true;
-                break;
-            }
+        string root;
+        {
+            lock_guard<recursive_mutex> lock(storageConfigMutex);
+            root = storageDownloadRootFor(file_path);
         }
-        if (!safe) {
+        // Admin-configured root aliases are supported. Do not follow links below a root.
+        if (root.empty() || file_path.size() <= root.size() || storagePathHasLink(file_path, root.size())) {
             invoker(401, StrCaseMap{}, "You can not download files outside the root directory");
             return;
         }
