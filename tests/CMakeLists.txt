@@ -43,24 +43,35 @@ set(GATING_TESTS
   test_av1_rtmp
   test_amf
   test_h26x_short_frame
+  test_rtp_sei_dts
   test_hls_cookie_data
   test_hls_playback_auth
   test_hls_master_playlist
   test_mp4_open_missing_file
+  test_mp4_record_split
   test_http_cookie_path_bounds
+  test_http_string_body
+  test_mp4_multi_audio_track
   test_media_source_tracks
   test_mp4_vod_path_limit
+  test_muxer_duplicate_track
   test_rtcp_xr_bounds
+  test_player_proxy_multi_track
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
   test_rtp_sender_first_rtp_info
+  test_rtp_encoder_safety
   test_rtmp_play_stream_index
+  test_mp4_send_rtp_tail
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
+  test_mp4_vod_concurrent
+  test_rtsp_play_track
   test_session_media_info
   test_srt_caller_port
   test_srt_crypto_bounds
   test_sortor
+  test_sdp_parser
   test_stun_attribute_bounds
   test_ice_agent_response
   test_webrtc_regression

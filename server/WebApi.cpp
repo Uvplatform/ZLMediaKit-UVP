@@ -1515,16 +1515,32 @@ void installWebApi() {
         // Filter hit count
         int count_hit = 0;
         int count_closed = 0;
-        list<MediaSource::Ptr> media_list;
+        string skip_reason;
+        list<pair<MediaSource::Ptr, EventPoller::Ptr>> media_list;
         MediaSource::for_each_media([&](const MediaSource::Ptr &media) {
             ++count_hit;
-            media_list.emplace_back(media);
+            try {
+                // 关闭一个源后，同一路流其他协议的源也会失效，所以须在开始关闭前获取全部归属线程
+                // After a source is closed, the sources of the other protocols of the same stream become invalid too,
+                // so all the owner pollers must be got before closing any of them
+                media_list.emplace_back(media, media->getOwnerPoller());
+            } catch (std::exception &ex) {
+                // 该源正在关闭或尚未就绪，无法关闭，跳过；此时count_closed小于count_hit
+                // This source is being closed or is not ready yet, so it can not be closed and is skipped; count_closed is less than count_hit then
+                skip_reason = ex.what();
+            }
         }, allArgs["schema"], allArgs["vhost"], allArgs["app"], allArgs["stream"]);
 
         bool force = allArgs["force"].as<bool>();
-        for (auto &media : media_list) {
-            media->getOwnerPoller()->async([media, force]() { media->close(force); });
+        for (auto &pr : media_list) {
+            auto &media = pr.first;
+            pr.second->async([media, force]() { media->close(force); });
             ++count_closed;
+        }
+        if (count_closed < count_hit) {
+            // 每个请求只打印一行，避免同时关流时刷屏
+            // Only one line for each request, to avoid flooding the log when streams are closed by several requests at the same time
+            WarnL << "skipped " << count_hit - count_closed << " sources, one of them: " << skip_reason;
         }
         val["count_hit"] = count_hit;
         val["count_closed"] = count_closed;
@@ -2505,6 +2521,27 @@ void installWebApi() {
         bool have_old_snap = false, res_old_snap = false;
         int expire_sec = allArgs["expire_sec"];
         auto scan_path = File::absolutePath(MD5(allArgs["url"]).hexdigest(), snap_root) + "/";
+        if (allArgs["force"]) {
+            // 强制截取最新图片，不使用也不修改缓存，截图失败时返回错误
+            // Force to take the latest screenshot, neither use nor change the cache, and return an error if it fails
+            auto force_snap = scan_path + makeRandStr(16) + ".tmp";
+            File::create_path(force_snap, 0777);
+            FFmpegSnap::makeSnap(allArgs["async"], allArgs["url"], force_snap, allArgs["timeout_sec"], [invoker, force_snap, headerOut, val](bool success, const string &err_msg) mutable {
+                auto data = success ? File::loadFile(force_snap) : string();
+                File::delete_file(force_snap);
+                if (data.empty()) {
+                    val["code"] = API::OtherFailed;
+                    val["msg"] = err_msg.empty() ? "make snap failed" : err_msg;
+                    invoker(200, headerOut, val.toStyledString());
+                    return;
+                }
+                StrCaseMap header;
+                header["Content-Type"] = HttpFileManager::getContentType(".jpeg");
+                invoker(200, header, data);
+            });
+            return;
+        }
+
         string new_snap = StrPrinter << scan_path << time(NULL) << ".jpeg";
 
         File::scanDir(scan_path, [&](const string &path, bool isDir) {
@@ -2614,6 +2651,9 @@ void installWebApi() {
         WebRtcPluginManager::Instance().negotiateSdp(session, type, *args, [invoker, offer, headerOut, location](const WebRtcInterface &exchanger) mutable {
             auto &handler = const_cast<WebRtcInterface &>(exchanger);
             try {
+                // 先生成answer，失败时不能返回Location(包含删除用的token)
+                // Generate the answer first, Location (with the token for deleting) must not be returned if it fails
+                auto answer = handler.getAnswerSdp(offer);
                 // Encode query params since transport id/token may contain '+' or '/'.
                 HttpArgs delete_args;
                 delete_args["id"] = exchanger.getIdentifier();
@@ -2622,7 +2662,7 @@ void installWebApi() {
                 // Set return type
                 headerOut["Content-Type"] = "application/sdp";
                 headerOut["Location"] = location + "?" + delete_args.make();
-                invoker(201, headerOut, handler.getAnswerSdp(offer));
+                invoker(201, headerOut, answer);
             } catch (std::exception &ex) {
                 headerOut["Content-Type"] = "text/plain";
                 invoker(406, headerOut, ex.what());
