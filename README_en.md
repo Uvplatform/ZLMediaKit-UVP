@@ -4,12 +4,12 @@
 
 **Companion streaming media baseline synced with upstream [ZLMediaKit/ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit) (MIT License)**
 
-[![GitHub stars](https://img.shields.io/github/stars/FrankUVP/ZLMediaKit-UVP?style=flat-square)](https://github.com/FrankUVP/ZLMediaKit-UVP/stargazers)
+[![GitHub stars](https://img.shields.io/github/stars/Uvplatform/ZLMediaKit-UVP?style=flat-square)](https://github.com/Uvplatform/ZLMediaKit-UVP/stargazers)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3DA639?style=flat-square)](LICENSE)
 [![Upstream: ZLMediaKit](https://img.shields.io/badge/Upstream-ZLMediaKit%20master-1F6FEB?style=flat-square)](https://github.com/ZLMediaKit/ZLMediaKit)
 
 <p>
-  <a href="https://github.com/FrankUVP/uvp-gb28181"><b>UVP-GB28181 Platform</b></a> ·
+  <a href="https://github.com/Uvplatform/uvp-gb28181"><b>UVP-GB28181 Platform</b></a> ·
   <a href="https://gb28181.uvplatform.com">Live Demo</a> ·
   <a href="https://uvplatform.com/">Website</a> ·
   <a href="https://gitee.com/Frank-Coding/ZLMediaKit-UVP">Gitee Mirror</a> ·
@@ -18,16 +18,16 @@
 
 </div>
 
-> **Fork Notice & Upstream Attribution**: This repository is the UVP ecosystem companion fork of [ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit), maintained to provide a reproducible, synchronized media-server baseline for [UVP-GB28181](https://github.com/FrankUVP/uvp-gb28181) standalone packages, Docker images, GB/T 28181 RTP/PS ingestion, and Hook/API integration. All core media engine credit belongs to the upstream ZLMediaKit project under its original MIT License.
+> **Fork Notice & Upstream Attribution**: This repository is the UVP ecosystem companion fork of [ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit), maintained to provide a reproducible, synchronized media-server baseline for [UVP-GB28181](https://github.com/Uvplatform/uvp-gb28181) standalone packages, Docker images, GB/T 28181 RTP/PS ingestion, and Hook/API integration. All core media engine credit belongs to the upstream ZLMediaKit project under its original MIT License.
 
 ## UVP Open-Source Ecosystem
 
 | Project | Role | When to use it |
 | --- | --- | --- |
-| [UVP-GB28181](https://github.com/FrankUVP/uvp-gb28181) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181)) | GB/T 28181 upstream platform (Go + Vue 3 + ZLM) | Ready-to-deploy GB/T 28181-2016/2022 video access & management platform |
-| [UVP GB28181 Sim](https://github.com/FrankUVP/uvp-gb28181-sim) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim)) | Mobile simulator (Android / iOS) | QR-scan onboarding and real-camera streaming without physical IPCs |
-| [UVP GB28181 Sim Desktop](https://github.com/FrankUVP/uvp-gb28181-sim-desktop) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim-desktop)) | Desktop simulator + 10k stress tool (Rust + Tauri 2) | Long office/lab debugging, 215/216 directory trees, platform capacity testing |
-| [uvp-gb28181-openapi](https://github.com/FrankUVP/uvp-gb28181-openapi) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-openapi)) | OpenAPI v1 kit (121 ops · Python/Java/Go + Postman/Apifox) | Integrating business apps, AI vision gateways, or command dashboards |
+| [UVP-GB28181](https://github.com/Uvplatform/uvp-gb28181) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181)) | GB/T 28181 upstream platform (Go + Vue 3 + ZLM) | Ready-to-deploy GB/T 28181-2016/2022 video access & management platform |
+| [UVP GB28181 Sim](https://github.com/Uvplatform/uvp-gb28181-sim) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim)) | Mobile simulator (Android / iOS) | QR-scan onboarding and real-camera streaming without physical IPCs |
+| [UVP GB28181 Sim Desktop](https://github.com/Uvplatform/uvp-gb28181-sim-desktop) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim-desktop)) | Desktop simulator + 10k stress tool (Rust + Tauri 2) | Long office/lab debugging, 215/216 directory trees, platform capacity testing |
+| [uvp-gb28181-openapi](https://github.com/Uvplatform/uvp-gb28181-openapi) ([Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-openapi)) | OpenAPI v1 kit (121 ops · Python/Java/Go + Postman/Apifox) | Integrating business apps, AI vision gateways, or command dashboards |
 | **ZLMediaKit-UVP** (this repo) | Companion media-server fork (based on ZLMediaKit) | Building/customizing media nodes synced with the UVP-GB28181 baseline |
 
 ---
