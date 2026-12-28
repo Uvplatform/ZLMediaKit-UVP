@@ -4,12 +4,12 @@
 
 **基于 [ZLMediaKit/ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit)（MIT License）持续同步构建的 UVP 媒体节点基线**
 
-[![GitHub stars](https://img.shields.io/github/stars/FrankUVP/ZLMediaKit-UVP?style=flat-square)](https://github.com/FrankUVP/ZLMediaKit-UVP/stargazers)
+[![GitHub stars](https://img.shields.io/github/stars/Uvplatform/ZLMediaKit-UVP?style=flat-square)](https://github.com/Uvplatform/ZLMediaKit-UVP/stargazers)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3DA639?style=flat-square)](LICENSE)
 [![Upstream: ZLMediaKit](https://img.shields.io/badge/Upstream-ZLMediaKit%20master-1F6FEB?style=flat-square)](https://github.com/ZLMediaKit/ZLMediaKit)
 
 <p>
-  <a href="https://github.com/FrankUVP/uvp-gb28181"><b>UVP-GB28181 主平台</b></a> ·
+  <a href="https://github.com/Uvplatform/uvp-gb28181"><b>UVP-GB28181 主平台</b></a> ·
   <a href="https://gb28181.uvplatform.com">在线演示</a> ·
   <a href="https://uvplatform.com/">官网</a> ·
   <a href="https://gitee.com/Frank-Coding/ZLMediaKit-UVP">Gitee 镜像</a> ·
@@ -18,16 +18,16 @@
 
 </div>
 
-> **分支说明与上游致谢**：本仓库是开源项目 [ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit) 的 UVP 生态配套维护分支，用于保障 [UVP-GB28181](https://github.com/FrankUVP/uvp-gb28181) 绿色安装包、Docker 镜像与多媒体节点调度在 GB/T 28181 RTP/PS 收流、Hook 回调及协议互转上的版本基线一致与可复现构建。核心流媒体引擎全部归功于 ZLMediaKit 上游社区，遵循原始 MIT 许可证。
+> **分支说明与上游致谢**：本仓库是开源项目 [ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit) 的 UVP 生态配套维护分支，用于保障 [UVP-GB28181](https://github.com/Uvplatform/uvp-gb28181) 绿色安装包、Docker 镜像与多媒体节点调度在 GB/T 28181 RTP/PS 收流、Hook 回调及协议互转上的版本基线一致与可复现构建。核心流媒体引擎全部归功于 ZLMediaKit 上游社区，遵循原始 MIT 许可证。
 
 ## UVP 开源生态全家桶
 
 | 项目 | 角色 | 什么时候用 |
 | --- | --- | --- |
-| [UVP-GB28181](https://github.com/FrankUVP/uvp-gb28181)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181)） | 国标上级平台（Go + Vue 3 + ZLM） | 需要一套可观测、开箱即用的 GB/T 28181-2016/2022 接入与管理平台 |
-| [UVP GB28181 Sim](https://github.com/FrankUVP/uvp-gb28181-sim)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim)） | 手机端单设备模拟器（Android / iOS） | 手边只有手机、出差现场，扫码快速跑通注册 → 点播 → 回放全链路 |
-| [UVP GB28181 Sim Desktop](https://github.com/FrankUVP/uvp-gb28181-sim-desktop)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim-desktop)） | 桌面端模拟器 + 万级压测工具（Rust + Tauri 2） | 办公室 / 机房长时间联调、215/216 多级目录、摸底上级平台承载上限 |
-| [uvp-gb28181-openapi](https://github.com/FrankUVP/uvp-gb28181-openapi)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-openapi)） | OpenAPI v1 接入套件（121 接口 · Python/Java/Go + Postman/Apifox） | 业务系统、AI 视觉分析网关或指挥大屏免抓包对接国标平台 |
+| [UVP-GB28181](https://github.com/Uvplatform/uvp-gb28181)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181)） | 国标上级平台（Go + Vue 3 + ZLM） | 需要一套可观测、开箱即用的 GB/T 28181-2016/2022 接入与管理平台 |
+| [UVP GB28181 Sim](https://github.com/Uvplatform/uvp-gb28181-sim)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim)） | 手机端单设备模拟器（Android / iOS） | 手边只有手机、出差现场，扫码快速跑通注册 → 点播 → 回放全链路 |
+| [UVP GB28181 Sim Desktop](https://github.com/Uvplatform/uvp-gb28181-sim-desktop)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-sim-desktop)） | 桌面端模拟器 + 万级压测工具（Rust + Tauri 2） | 办公室 / 机房长时间联调、215/216 多级目录、摸底上级平台承载上限 |
+| [uvp-gb28181-openapi](https://github.com/Uvplatform/uvp-gb28181-openapi)（[Gitee](https://gitee.com/Frank-Coding/uvp-gb28181-openapi)） | OpenAPI v1 接入套件（121 接口 · Python/Java/Go + Postman/Apifox） | 业务系统、AI 视觉分析网关或指挥大屏免抓包对接国标平台 |
 | **ZLMediaKit-UVP**（本项目） | 配套流媒体服务分支（基于 ZLMediaKit） | 需要与 UVP-GB28181 同步基线的流媒体节点源码构建与私有化定制 |
 
 ---
