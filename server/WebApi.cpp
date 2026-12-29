@@ -48,6 +48,7 @@
 #endif //ENABLE_MYSQL
 
 #include "WebApi.h"
+#include "ApiSecret.h"
 #include "WebHook.h"
 #include "FFmpegSource.h"
 #include "MediaTrafficStatistic.h"
@@ -103,7 +104,7 @@ const string kDownloadRoot = API_FIELD"downloadRoot";
 
 static onceToken token([]() {
     mINI::Instance()[kApiDebug] = "1";
-    mINI::Instance()[kSecret] = "035c73f7-bb6b-4889-a715-d9eb2d1925cc";
+    mINI::Instance()[kSecret] = API::kDefaultSecret;
     mINI::Instance()[kSnapRoot] = "./www/snap/";
     mINI::Instance()[kDefaultSnap] = "./www/logo.png";
     mINI::Instance()[kDownloadRoot] = "./www";
@@ -1227,7 +1228,8 @@ static constexpr size_t kLoginedCookieLifeSeconds = 24 * 3600;
 
 template <typename T>
 void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &headerOut, const HttpAllArgs<T> &allArgs, Json::Value &val) {
-    GET_CONFIG(std::string, api_secret, API::kSecret);
+    GET_CONFIG(std::string, configured_secret, API::kSecret);
+    const auto &api_secret = API::resolveSecret(configured_secret);
 
     auto ip = sender.get_peer_ip();
     if (!HttpFileManager::isIPAllowed(ip)) {
@@ -3107,7 +3109,8 @@ void installWebApi() {
         auto logined_cookie = HttpCookieManager::Instance().getCookie(kLoginedCookieName, allArgs.getParser().getHeader());
 
         CHECK_ARGS("digest");
-        GET_CONFIG(std::string, api_secret, API::kSecret);
+        GET_CONFIG(std::string, configured_secret, API::kSecret);
+        const auto &api_secret = API::resolveSecret(configured_secret);
 
         auto unlogin_cookie = HttpCookieManager::Instance().getCookie(kUnLoginCookieName, allArgs.getParser().getHeader());
         // MD5("zlmediakit:"+${secret}+":" +${cookie})
