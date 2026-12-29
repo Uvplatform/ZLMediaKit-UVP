@@ -415,23 +415,25 @@ static bool storagePathUnderDir(const string &path, const string &dir) {
     return candidate.size() >= prefix.size() && candidate.compare(0, prefix.size(), prefix) == 0;
 }
 
+static std::set<std::string> storageDownloadRootsFromConfig(const string &str) {
+    set<string> ret;
+    for (auto item : toolkit::split(str, ";")) {
+        item = trim(item);
+        if (item.empty()) continue;
+#ifdef _WIN32
+        std::replace(item.begin(), item.end(), '\\', '/');
+#endif
+        auto root = File::absolutePath("", item, true);
+        if (root.empty()) continue;
+        if (root.back() != '/') root.push_back('/');
+        ret.emplace(std::move(root));
+    }
+    return ret;
+}
+
 // Both the probe and downloadFile must agree on separators and directory boundaries.
 static string storageDownloadRootFor(const string &path) {
-    GET_CONFIG_FUNC(std::set<std::string>, roots, API::kDownloadRoot, [](const string &str) {
-        set<string> ret;
-        for (auto item : toolkit::split(str, ";")) {
-            item = trim(item);
-            if (item.empty()) continue;
-#ifdef _WIN32
-            std::replace(item.begin(), item.end(), '\\', '/');
-#endif
-            auto root = File::absolutePath("", item, true);
-            if (root.empty()) continue;
-            if (root.back() != '/') root.push_back('/');
-            ret.emplace(std::move(root));
-        }
-        return ret;
-    });
+    GET_CONFIG_FUNC(std::set<std::string>, roots, API::kDownloadRoot, storageDownloadRootsFromConfig);
     // Prefer the most specific configured alias when historical roots overlap.
     string match;
     for (const auto &root : roots) {
